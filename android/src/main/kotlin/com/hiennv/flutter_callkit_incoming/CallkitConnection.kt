@@ -7,6 +7,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.OutcomeReceiver
+import android.telecom.CallAudioState
+import android.telecom.CallEndpoint
+import android.telecom.CallEndpointException
 import android.telecom.Connection
 import android.telecom.DisconnectCause
 import android.telecom.TelecomManager
@@ -53,6 +57,16 @@ class CallkitConnection(
         private val activeConnections = ConcurrentHashMap<String, CallkitConnection>()
 
         fun find(callId: String): CallkitConnection? = activeConnections[callId]
+            ?: activeConnections.entries.firstOrNull { it.key.equals(callId, ignoreCase = true) }?.value
+
+        /**
+         * Hears Telecom's audio route for every call: (call id, route, supported
+         * route mask), routes as [CallAudioState] ROUTE_* values. The app sets it
+         * to follow and drive a call's output; Telecom owns a self-managed call's
+         * route, so AudioManager changes made beside it don't stick.
+         */
+        @Volatile
+        var routeListener: ((String, Int, Int) -> Unit)? = null
 
         fun register(callId: String, conn: CallkitConnection) {
             activeConnections[callId] = conn
@@ -81,6 +95,96 @@ class CallkitConnection(
         connectionCapabilities = CAPABILITY_MUTE or CAPABILITY_HOLD or CAPABILITY_SUPPORT_HOLD
         register(callId, this)
         Log.d(TAG, "Connection created id=$callId active=${activeCount()}")
+    }
+
+    // -------------------------------------------------------------------------
+    // Audio route
+    //
+    // Telecom owns a self-managed call's route. The app reads it here and asks
+    // for a change with [requestRoute]: Connection.setAudioRoute up to API 33,
+    // requestCallEndpointChange from API 34 (where setAudioRoute is deprecated).
+    // -------------------------------------------------------------------------
+
+    /** Telecom's route for this call (CallAudioState.ROUTE_*). */
+    @Volatile
+    var route: Int = CallAudioState.ROUTE_EARPIECE
+        private set
+
+    /** The routes this call can take now (a CallAudioState ROUTE_* mask). */
+    @Volatile
+    var supportedRoutes: Int = CallAudioState.ROUTE_EARPIECE or CallAudioState.ROUTE_SPEAKER
+        private set
+
+    @Volatile
+    private var endpoints: List<Any> = emptyList()
+
+    private fun publishRoute(newRoute: Int, mask: Int) {
+        route = newRoute
+        supportedRoutes = mask
+        Log.d(TAG, "route id=$callId route=$newRoute supported=$mask")
+        routeListener?.invoke(callId, newRoute, mask)
+    }
+
+    // Deprecated in API 34 but still delivered there; kept as the one path for
+    // every version, with onCallEndpointChanged as a second source on 34+.
+    @Deprecated("Deprecated in Java")
+    override fun onCallAudioStateChanged(state: CallAudioState?) {
+        @Suppress("DEPRECATION")
+        super.onCallAudioStateChanged(state)
+        state ?: return
+        publishRoute(state.route, state.supportedRouteMask)
+    }
+
+    @RequiresApi(34)
+    override fun onAvailableCallEndpointsChanged(availableEndpoints: List<CallEndpoint>) {
+        super.onAvailableCallEndpointsChanged(availableEndpoints)
+        endpoints = availableEndpoints
+        var mask = 0
+        for (e in availableEndpoints) mask = mask or routeOf(e.endpointType)
+        if (mask != 0) publishRoute(route, mask)
+    }
+
+    @RequiresApi(34)
+    override fun onCallEndpointChanged(callEndpoint: CallEndpoint) {
+        super.onCallEndpointChanged(callEndpoint)
+        publishRoute(routeOf(callEndpoint.endpointType), supportedRoutes)
+    }
+
+    @RequiresApi(34)
+    private fun routeOf(endpointType: Int): Int = when (endpointType) {
+        CallEndpoint.TYPE_SPEAKER -> CallAudioState.ROUTE_SPEAKER
+        CallEndpoint.TYPE_BLUETOOTH -> CallAudioState.ROUTE_BLUETOOTH
+        CallEndpoint.TYPE_WIRED_HEADSET -> CallAudioState.ROUTE_WIRED_HEADSET
+        CallEndpoint.TYPE_STREAMING -> CallAudioState.ROUTE_STREAMING
+        else -> CallAudioState.ROUTE_EARPIECE
+    }
+
+    /** Asks Telecom to move this call's audio to [target] (CallAudioState.ROUTE_*). */
+    fun requestRoute(target: Int) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            val type = when (target) {
+                CallAudioState.ROUTE_SPEAKER -> CallEndpoint.TYPE_SPEAKER
+                CallAudioState.ROUTE_BLUETOOTH -> CallEndpoint.TYPE_BLUETOOTH
+                CallAudioState.ROUTE_WIRED_HEADSET -> CallEndpoint.TYPE_WIRED_HEADSET
+                else -> CallEndpoint.TYPE_EARPIECE
+            }
+            val endpoint = endpoints.filterIsInstance<CallEndpoint>().firstOrNull { it.endpointType == type }
+            if (endpoint != null) {
+                requestCallEndpointChange(
+                    endpoint,
+                    appContext.mainExecutor,
+                    object : OutcomeReceiver<Void, CallEndpointException> {
+                        override fun onResult(result: Void?) {}
+                        override fun onError(error: CallEndpointException) {
+                            Log.w(TAG, "endpoint change to $type failed: ${error.code}")
+                        }
+                    },
+                )
+                return
+            }
+        }
+        @Suppress("DEPRECATION")
+        setAudioRoute(target)
     }
 
     // -------------------------------------------------------------------------
